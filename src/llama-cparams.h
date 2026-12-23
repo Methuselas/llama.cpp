@@ -3,10 +3,34 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
+
+// bytes of KV cache placed so far, shared by all KV caches of one context
+struct llama_kv_placement {
+    size_t device_limit = 0; // per device, 0 = no limit
+    size_t mapped_limit = 0; // 0 = no limit
+
+    std::map<ggml_backend_dev_t, size_t> device_used;
+    size_t mapped_used = 0;
+
+    void reset() {
+        device_used.clear();
+        mapped_used = 0;
+    }
+};
+
+// KV cache offload setting, converts to and from bool
+struct llama_kv_offload {
+    bool enabled;
+    llama_kv_placement * placement = nullptr;
+
+    llama_kv_offload(bool enabled = false) : enabled(enabled) {}
+    operator bool() const { return enabled; }
+};
 
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
@@ -39,7 +63,7 @@ struct llama_cparams {
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
-    bool offload_kqv;
+    llama_kv_offload offload_kqv;
     bool flash_attn;
     bool auto_fa;
     bool fused_dsv4_hc_pre;

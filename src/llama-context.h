@@ -360,6 +360,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    llama_kv_placement kv_placement;
     bool kv_rows_active = false;
 
     llama_adapter_cvec_ptr  cvec;

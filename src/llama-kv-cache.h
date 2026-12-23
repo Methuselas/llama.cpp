@@ -105,7 +105,7 @@ public:
                     ggml_type   type_k,
                     ggml_type   type_v,
                          bool   v_trans,
-                         bool   offload,
+                         llama_kv_offload   offload,
                          bool   unified,
                      uint32_t   kv_size,
                      uint32_t   n_seq_max,

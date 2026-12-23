@@ -441,6 +441,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // exact hybrid KV cache: whole K and V tensors stay in device memory up to kv_device_limit,
+        // the others go to pinned host memory that the device kernels use directly (needs backend support)
+        size_t kv_device_limit; // max bytes of KV cache per device, 0 = no limit
+        size_t kv_mapped_limit; // max bytes of KV cache in device-mapped host memory, 0 = no limit
     };
 
     struct llama_model_tensor_override {
