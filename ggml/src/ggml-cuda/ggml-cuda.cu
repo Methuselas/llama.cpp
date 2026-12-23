@@ -2180,6 +2180,8 @@ static void ggml_cuda_flash_attn_ext_staged(ggml_backend_cuda_context & ctx, ggm
     k->data = k_data;
 }
 
+static bool ggml_cuda_graph_opt_enabled();
+
 bool ggml_backend_cuda_set_mapped_staging(ggml_backend_t backend, ggml_backend_buffer_t buffer) {
     GGML_ASSERT(ggml_backend_is_cuda(backend));
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
@@ -2188,8 +2190,7 @@ bool ggml_backend_cuda_set_mapped_staging(ggml_backend_t backend, ggml_backend_b
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
         return false;
 #endif
-        const char * opt = getenv("GGML_CUDA_GRAPH_OPT");
-        if (opt != nullptr && atoi(opt) == 1) {
+        if (ggml_cuda_graph_opt_enabled()) {
             GGML_LOG_ERROR("%s: one staging buffer cannot serve concurrent streams (GGML_CUDA_GRAPH_OPT=1)\n", __func__);
             return false;
         }
