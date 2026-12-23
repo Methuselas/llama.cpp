@@ -119,62 +119,115 @@ static void test_device(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft_
     ggml_backend_free(backend);
 }
 
-// attention over K/V in mapped memory gives the same result as over K/V in device memory
-static void test_attention(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft_mapped) {
-    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-    CHECK(backend != nullptr);
+typedef bool (*set_staging_t)(ggml_backend_t, ggml_backend_buffer_t);
 
+enum kv_layout {
+    KV_SEPARATE, // K and V are different tensors
+    KV_SAME,     // one tensor is both
+    KV_VIEW,     // V is a view of the data of K
+};
+
+// one attention op over K/V in buft_kv, evaluated often enough to launch a captured CUDA graph,
+// with new K/V before the last evaluation
+static std::vector<float> attention(ggml_backend_t backend, ggml_backend_buffer_type_t buft_kv, ggml_type type, kv_layout layout) {
     const int n_embd = 64, n_batch = 4, n_head = 4, n_kv = 512;
     ggml_init_params params = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
 
-    std::vector<ggml_fp16_t> vk(n_embd * n_head * n_kv), vv(n_embd * n_head * n_kv);
-    std::vector<float> vq(n_embd * n_batch * n_head);
+    std::vector<float> vk(n_embd * n_head * n_kv), vv(vk.size()), vq(n_embd * n_batch * n_head);
     for (size_t i = 0; i < vk.size(); i++) {
-        vk[i] = ggml_fp32_to_fp16((float) (i % 17) / 17.0f - 0.5f);
-        vv[i] = ggml_fp32_to_fp16((float) (i % 29) / 29.0f - 0.5f);
+        vk[i] = (float) (i % 17) / 17.0f - 0.5f;
+        vv[i] = (float) (i % 29) / 29.0f - 0.5f;
     }
     for (size_t i = 0; i < vq.size(); i++) {
         vq[i] = (float) (i % 13) / 13.0f - 0.5f;
     }
+    const auto convert = [&](const std::vector<float> & src) {
+        std::vector<uint8_t> dst(ggml_row_size(type, n_embd * n_head) * n_kv);
+        ggml_quantize_chunk(type, src.data(), dst.data(), 0, n_kv, n_embd * n_head, nullptr);
+        return dst;
+    };
 
-    std::vector<float> result[2];
-    for (int mapped = 0; mapped < 2; mapped++) {
-        ggml_context_ptr ctx_kv(ggml_init(params));
-        ggml_tensor * k = ggml_new_tensor_2d(ctx_kv.get(), GGML_TYPE_F16, n_embd * n_head, n_kv);
-        ggml_tensor * v = ggml_new_tensor_2d(ctx_kv.get(), GGML_TYPE_F16, n_embd * n_head, n_kv);
-        ggml_backend_buffer_ptr buf_kv(ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv.get(),
-                mapped ? buft_mapped : ggml_backend_get_default_buffer_type(backend)));
-        CHECK(buf_kv);
-        ggml_backend_tensor_set(k, vk.data(), 0, ggml_nbytes(k));
-        ggml_backend_tensor_set(v, vv.data(), 0, ggml_nbytes(v));
+    ggml_context_ptr ctx_kv(ggml_init(params));
+    ggml_tensor * k = ggml_new_tensor_2d(ctx_kv.get(), type, n_embd * n_head, n_kv);
+    ggml_tensor * v = ggml_new_tensor_2d(ctx_kv.get(), type, n_embd * n_head, n_kv);
+    ggml_backend_buffer_ptr buf_kv(ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv.get(), buft_kv));
+    CHECK(buf_kv);
+    ggml_backend_tensor_set(k, convert(vk).data(), 0, ggml_nbytes(k));
+    ggml_backend_tensor_set(v, convert(vv).data(), 0, ggml_nbytes(v));
 
-        ggml_context_ptr ctx_q(ggml_init(params));
-        ggml_tensor * q = ggml_new_tensor_3d(ctx_q.get(), GGML_TYPE_F32, n_embd, n_batch, n_head);
-        ggml_backend_buffer_ptr buf_q(ggml_backend_alloc_ctx_tensors(ctx_q.get(), backend));
-        ggml_backend_tensor_set(q, vq.data(), 0, ggml_nbytes(q));
+    ggml_context_ptr ctx_q(ggml_init(params));
+    ggml_tensor * q = ggml_new_tensor_3d(ctx_q.get(), GGML_TYPE_F32, n_embd, n_batch, n_head);
+    ggml_backend_buffer_ptr buf_q(ggml_backend_alloc_ctx_tensors(ctx_q.get(), backend));
+    ggml_backend_tensor_set(q, vq.data(), 0, ggml_nbytes(q));
 
-        // the same view and permute layout the KV cache uses
-        ggml_context_ptr ctx_graph(ggml_init(params));
-        ggml_tensor * kv = ggml_permute(ctx_graph.get(), ggml_view_3d(ctx_graph.get(), k, n_embd, n_head, n_kv,
-                k->nb[0] * n_embd, k->nb[1], 0), 0, 2, 1, 3);
-        ggml_tensor * vvw = ggml_permute(ctx_graph.get(), ggml_view_3d(ctx_graph.get(), v, n_embd, n_head, n_kv,
-                v->nb[0] * n_embd, v->nb[1], 0), 0, 2, 1, 3);
-        ggml_tensor * out = ggml_flash_attn_ext(ctx_graph.get(), q, kv, vvw, nullptr, 0.125f, 0.0f, 0.0f);
-        ggml_cgraph * graph = ggml_new_graph(ctx_graph.get());
-        ggml_build_forward_expand(graph, out);
+    // the same view and permute layout the KV cache uses
+    ggml_context_ptr ctx_graph(ggml_init(params));
+    const auto view = [&](ggml_tensor * t) {
+        return ggml_permute(ctx_graph.get(), ggml_view_3d(ctx_graph.get(), t, n_embd, n_head, n_kv,
+                ggml_row_size(type, n_embd), t->nb[1], 0), 0, 2, 1, 3);
+    };
+    ggml_tensor * kq  = view(k);
+    ggml_tensor * vq2 = layout == KV_SAME ? kq : view(layout == KV_VIEW ? k : v);
+    ggml_tensor * out = ggml_flash_attn_ext(ctx_graph.get(), q, kq, vq2, nullptr, 0.125f, 0.0f, 0.0f);
+    ggml_cgraph * graph = ggml_new_graph(ctx_graph.get());
+    ggml_build_forward_expand(graph, out);
 
-        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-        CHECK(ggml_gallocr_alloc_graph(galloc, graph));
+    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    CHECK(ggml_gallocr_alloc_graph(galloc, graph));
+    const void * k_data = kq->data;
+    const void * v_data = vq2->data;
+
+    std::vector<float> result(ggml_nelements(out)), first(result.size());
+    for (int i = 0; i < 4; i++) {
+        if (i == 3) {
+            first = result;
+            std::swap(vk, vv);
+            ggml_backend_tensor_set(k, convert(vk).data(), 0, ggml_nbytes(k));
+            ggml_backend_tensor_set(v, convert(vv).data(), 0, ggml_nbytes(v));
+        }
         CHECK(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
-        // a second launch of the same graph must give the same values
-        CHECK(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
-        ggml_backend_synchronize(backend);
-
-        result[mapped].resize(ggml_nbytes(out) / sizeof(float));
-        ggml_backend_tensor_get(out, result[mapped].data(), 0, ggml_nbytes(out));
-        ggml_gallocr_free(galloc);
+        ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+        // the graph must be left as it was
+        CHECK(kq->data == k_data && vq2->data == v_data);
     }
-    CHECK(result[0] == result[1]);
+    CHECK(first != result);
+    first.insert(first.end(), result.begin(), result.end());
+
+    ggml_gallocr_free(galloc);
+    return first;
+}
+
+// attention over K/V in mapped memory gives the same result as over K/V in device memory, with and without staging
+static void test_attention(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft_mapped, set_staging_t set_staging) {
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    CHECK(backend != nullptr);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (kv_layout layout : { KV_SEPARATE, KV_SAME, KV_VIEW }) {
+            const std::vector<float> expected = attention(backend, buft, type, layout);
+            CHECK(attention(backend, buft_mapped, type, layout) == expected);
+            if (!set_staging) {
+                continue;
+            }
+            // enough for K and V, and too small for them: read directly
+            for (size_t size : { (size_t) 1024 * 1024, (size_t) 4096 }) {
+                ggml_backend_buffer_ptr staging(ggml_backend_buft_alloc_buffer(buft, size));
+                CHECK(staging);
+                CHECK(set_staging(backend, staging.get()));
+                CHECK(attention(backend, buft_mapped, type, layout) == expected);
+                CHECK(attention(backend, buft,        type, layout) == expected);
+                CHECK(set_staging(backend, nullptr));
+            }
+        }
+    }
+
+    // the staging buffer must be device memory
+    if (set_staging) {
+        ggml_backend_buffer_ptr mapped(ggml_backend_buft_alloc_buffer(buft_mapped, 4096));
+        CHECK(mapped);
+        CHECK(!set_staging(backend, mapped.get()));
+    }
 
     ggml_backend_free(backend);
 }
@@ -192,7 +245,8 @@ int main() {
         }
         printf("testing %s\n", ggml_backend_dev_name(dev));
         test_device(dev, get_mapped(dev));
-        test_attention(dev, get_mapped(dev));
+        test_attention(dev, get_mapped(dev), (set_staging_t) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_set_mapped_staging"));
         tested++;
     }
 

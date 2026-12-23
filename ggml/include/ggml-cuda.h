@@ -33,6 +33,11 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
 // pinned host buffer mapped into the device address space, kernels of this device can use it in place of device memory
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_mapped_buffer_type(int device);
 
+// device buffer that ggml_flash_attn_ext copies mapped K/V into before its kernels read them, NULL to read them directly
+// an op whose K/V do not fit reads them directly; the caller keeps the ownership, the buffer must outlive its use by the backend
+// returns false and changes nothing if the backend cannot use the buffer
+GGML_BACKEND_API bool ggml_backend_cuda_set_mapped_staging(ggml_backend_t backend, ggml_backend_buffer_t buffer);
+
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
 

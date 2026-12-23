@@ -1033,10 +1033,6 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         GGML_LOG_INFO("%s: mapped K/V staging on device %d: %zu attention ops staged, %.2f MiB copied, %zu ops read mapped memory directly\n",
                 __func__, device, staged_nodes, staged_bytes / 1024.0 / 1024.0, unstaged_nodes);
     }
-    if (staging != nullptr) {
-        ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(staging));
-    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2078,104 +2074,109 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
-// [TAG_MAPPED_STAGING] GGML_CUDA_MAPPED_STAGING_MIB: size of the device scratch, 0 (default) reads mapped memory directly
-static size_t ggml_cuda_staging_limit() {
-    static const size_t limit = [] {
-        const char * env = getenv("GGML_CUDA_MAPPED_STAGING_MIB");
-        const long long mib = env != nullptr ? atoll(env) : 0;
-        const char * opt = getenv("GGML_CUDA_GRAPH_OPT");
-        if (mib > 0 && opt != nullptr && atoi(opt) == 1) {
-            GGML_LOG_WARN("%s: staging is not used with concurrent streams (GGML_CUDA_GRAPH_OPT=1)\n", __func__);
-            return (size_t) 0;
-        }
-        return mib > 0 ? (size_t) mib * 1024 * 1024 : (size_t) 0;
-    }();
-    return limit;
-}
-
+// [TAG_MAPPED_STAGING]
 static bool ggml_cuda_tensor_is_mapped(const ggml_tensor * t) {
     ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
     return buffer != nullptr && ggml_backend_buft_is_cuda_mapped(buffer->buft);
 }
 
-// scratch bytes needed by the K and V of an attention node, 0 if neither is mapped
-static size_t ggml_cuda_staging_size(const ggml_tensor * node) {
-    if (node->op != GGML_OP_FLASH_ATTN_EXT) {
-        return 0;
-    }
-    size_t size = 0;
-    for (int i = 1; i <= 2; i++) {
-        if (ggml_cuda_tensor_is_mapped(node->src[i])) {
-            size += GGML_PAD(ggml_nbytes(node->src[i]), 256);
-        }
-    }
-    return size;
+// bytes of the scratch that a tensor takes, 0 if it is not mapped
+static size_t ggml_cuda_staging_size(const ggml_tensor * t) {
+    return ggml_cuda_tensor_is_mapped(t) ? GGML_PAD(ggml_nbytes(t), 256) : 0;
 }
 
-// runs before capture: allocates the scratch and counts what this graph copies when it is launched
-static void ggml_cuda_staging_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
-    const size_t limit = ggml_cuda_staging_limit();
-    if (limit == 0) {
+// the same for the K and V of an attention node; one tensor can be both
+static size_t ggml_cuda_staging_size_kv(const ggml_tensor * node) {
+    const ggml_tensor * k = node->src[1];
+    const ggml_tensor * v = node->src[2];
+    return ggml_cuda_staging_size(k) + (v != k ? ggml_cuda_staging_size(v) : 0);
+}
+
+// counts what this graph copies when it is launched: a captured CUDA graph does not run the code of the nodes again
+static void ggml_cuda_staging_count(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    if (ctx.staging == nullptr) {
         return;
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
-        const size_t size = ggml_is_empty(node) ? 0 : ggml_cuda_staging_size(node);
+        if (node->op != GGML_OP_FLASH_ATTN_EXT || ggml_is_empty(node)) {
+            continue;
+        }
+        const size_t size = ggml_cuda_staging_size_kv(node);
         if (size == 0) {
             continue;
         }
-        if (size <= limit && ctx.staging == nullptr && !ctx.staging_failed) {
-            const cudaError_t err = cudaMalloc(&ctx.staging, limit);
-            if (err != cudaSuccess) {
-                (void) cudaGetLastError();
-                ctx.staging = nullptr;
-                ctx.staging_failed = true;
-                GGML_LOG_WARN("%s: allocating the %.2f MiB staging buffer failed (%s), reading mapped memory directly\n",
-                        __func__, limit / 1024.0 / 1024.0, cudaGetErrorString(err));
-            } else {
-                GGML_LOG_INFO("%s: allocated a %.2f MiB staging buffer on device %d\n", __func__, limit / 1024.0 / 1024.0, ctx.device);
-            }
-        }
-        if (size <= limit && ctx.staging != nullptr) {
+        if (size <= ctx.staging_size) {
             ctx.staged_nodes++;
-            for (int j = 1; j <= 2; j++) {
-                ctx.staged_bytes += ggml_cuda_tensor_is_mapped(node->src[j]) ? ggml_nbytes(node->src[j]) : 0;
-            }
-        } else {
-            if (ctx.unstaged_nodes++ == 0 && size > limit) {
-                GGML_LOG_WARN("%s: %s needs %.2f MiB, more than the staging buffer, reading mapped memory directly\n",
-                        __func__, node->name, size / 1024.0 / 1024.0);
-            }
+            ctx.staged_bytes += size;
+        } else if (ctx.unstaged_nodes++ == 0) {
+            GGML_LOG_WARN("%s: %s needs %.2f MiB, more than the %.2f MiB staging buffer, reading mapped memory directly\n",
+                    __func__, node->name, size / 1024.0 / 1024.0, ctx.staging_size / 1024.0 / 1024.0);
         }
     }
 }
 
 // attention with mapped K/V: copy them to the scratch on the same stream, then run the unchanged kernel on the copies
 static void ggml_cuda_flash_attn_ext_staged(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const size_t size = ggml_cuda_staging_size(dst);
-    if (size == 0 || ctx.staging == nullptr || size > ggml_cuda_staging_limit()) {
+    const size_t size = ggml_cuda_staging_size_kv(dst);
+    if (size == 0 || size > ctx.staging_size) {
         ggml_cuda_flash_attn_ext(ctx, dst);
         return;
     }
 
     ggml_cuda_set_device(ctx.device);
-    void * data[2];
-    size_t offset = 0;
-    for (int i = 0; i < 2; i++) {
-        ggml_tensor * src = dst->src[i + 1];
-        data[i] = src->data;
-        if (ggml_cuda_tensor_is_mapped(src)) {
-            void * copy = (char *) ctx.staging + offset;
-            CUDA_CHECK(cudaMemcpyAsync(copy, src->data, ggml_nbytes(src), cudaMemcpyDefault, ctx.stream()));
-            src->data = copy;
-            offset += GGML_PAD(ggml_nbytes(src), 256);
-        }
+
+    // the tensors keep their identity, the kernels compare K and V to find out if they share data
+    ggml_tensor * k = dst->src[1];
+    ggml_tensor * v = dst->src[2];
+    void * k_data = k->data;
+    void * v_data = v->data;
+
+    const size_t size_k = ggml_cuda_staging_size(k);
+    if (size_k > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(ctx.staging, k_data, ggml_nbytes(k), cudaMemcpyDefault, ctx.stream()));
+    }
+    if (v != k && ggml_cuda_staging_size(v) > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(ctx.staging + size_k, v_data, ggml_nbytes(v), cudaMemcpyDefault, ctx.stream()));
+        v->data = ctx.staging + size_k;
+    }
+    if (size_k > 0) {
+        k->data = ctx.staging;
     }
 
     ggml_cuda_flash_attn_ext(ctx, dst);
 
-    dst->src[1]->data = data[0];
-    dst->src[2]->data = data[1];
+    v->data = v_data;
+    k->data = k_data;
+}
+
+bool ggml_backend_cuda_set_mapped_staging(ggml_backend_t backend, ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend));
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+
+    if (buffer != nullptr) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        return false;
+#endif
+        const char * opt = getenv("GGML_CUDA_GRAPH_OPT");
+        if (opt != nullptr && atoi(opt) == 1) {
+            GGML_LOG_ERROR("%s: one staging buffer cannot serve concurrent streams (GGML_CUDA_GRAPH_OPT=1)\n", __func__);
+            return false;
+        }
+        if (buffer->buft != ggml_backend_cuda_buffer_type(ctx->device)) {
+            GGML_LOG_ERROR("%s: the staging buffer must be device memory of the backend\n", __func__);
+            return false;
+        }
+    }
+
+    // captured graphs use the address of the previous buffer
+    ggml_backend_synchronize(backend);
+#ifdef USE_CUDA_GRAPH
+    ctx->cuda_graphs.clear();
+#endif
+    ctx->staging      = buffer ? (char *) ggml_backend_buffer_get_base(buffer) : nullptr;
+    ctx->staging_size = buffer ? ggml_backend_buffer_get_size(buffer) : 0;
+    return true;
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -3145,7 +3146,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
-    ggml_cuda_staging_prepare(*cuda_ctx, cgraph);
+    ggml_cuda_staging_count(*cuda_ctx, cgraph);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -4528,6 +4529,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #endif // GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_dev_get_mapped_buffer_type") == 0) {
         return (void *)ggml_backend_cuda_dev_get_mapped_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_set_mapped_staging") == 0) {
+        return (void *)ggml_backend_cuda_set_mapped_staging;
     }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;

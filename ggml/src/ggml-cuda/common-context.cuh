@@ -196,9 +196,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
-    // [TAG_MAPPED_STAGING] device scratch for attention K/V that live in mapped host memory, allocated once
-    void * staging = nullptr;
-    bool staging_failed = false;
+    // [TAG_MAPPED_STAGING] device scratch for attention K/V that live in mapped host memory, owned by the caller
+    char * staging = nullptr;
+    size_t staging_size = 0;
     size_t staged_bytes = 0;   // bytes copied by launched graphs
     size_t staged_nodes = 0;   // attention nodes that ran from the scratch
     size_t unstaged_nodes = 0; // attention nodes with mapped K/V that did not fit
