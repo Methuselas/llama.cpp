@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory = $true)][string]$BuildDir,
     [string]$Source = (Split-Path -Parent $PSScriptRoot),
     [string]$CudaArch = "75-real;89-real",
+    # extra header directory, e.g. for nvml.h when the toolkit was installed without the NVML headers
+    [string]$ExtraInclude = "",
     [int]$Jobs = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
 )
 $ErrorActionPreference = "Stop"
@@ -28,6 +30,7 @@ $batch = Join-Path ([IO.Path]::GetTempPath()) "llama-cuda-build-$PID.cmd"
     "@echo off",
     "call `"$vcvars`" x64 >nul || exit /b 1",
     "set `"PATH=$ninja;%PATH%`"",
+    $(if ($ExtraInclude) { "set `"INCLUDE=%INCLUDE%;$ExtraInclude`"" }),
     "$($configure.Replace('%', '%%')) || exit /b 1",
     "$build || exit /b 1"
 ) | Set-Content -LiteralPath $batch -Encoding Ascii
