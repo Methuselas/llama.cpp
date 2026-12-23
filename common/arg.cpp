@@ -2491,6 +2491,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_MAPPED_LIMIT"));
     add_opt(common_arg(
+        {"--kv-staging"}, "N",
+        string_format("use N MiB of --kv-device-limit as a buffer that flash attention copies the K/V of pinned host memory into, "
+            "much faster than reading them directly (0 = read directly, default: %d)", params.kv_staging),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-staging must not be negative");
+            }
+            params.kv_staging = value;
+        }
+    ).set_env("LLAMA_ARG_KV_STAGING"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),

@@ -323,6 +323,25 @@ For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with co
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.
 
+### KV Cache in Host Memory
+
+A KV cache that does not fit in device memory can be split: whole K and V tensors stay on the device up to a limit, the others go to pinned host memory that the device kernels use. The output does not change.
+
+| Option | Effect |
+| --- | --- |
+| `--kv-device-limit N` | at most N MiB of device memory per device for K/V, including the staging buffer |
+| `--kv-staging N` | N MiB of that limit are a buffer that attention copies K/V of host memory into before it reads them |
+| `--kv-mapped-limit N` | the load fails if more than N MiB of pinned host memory would be needed |
+
+Use `--kv-staging` whenever K/V go to host memory: reading them from the kernels is several times slower. The buffer must hold the K and V that one layer reads, else that layer reads host memory directly; the size that a full cache needs is logged at load time. With several sequences in a split KV cache (`--no-kv-unified`), a batch that spans sequences reads the range from the first to the last of them.
+
+Limitations:
+- The limits apply to each context. A draft model has its own context, with its own limits.
+- They cover K/V tensors, not recurrent states or compute buffers.
+- Staging needs flash attention and cannot be combined with `GGML_CUDA_GRAPH_OPT=1`.
+- HIP and MUSA builds do not support the split: a limit that would move K/V to host memory fails the load.
+- The operating system limits how much memory can be pinned. If it refuses the allocation, the load fails.
+
 ### Peer Access
 
 The environment variable `GGML_CUDA_P2P` can be set to enable peer-to-peer access between multiple GPUs, allowing them to transfer data directly rather than to go through system memory.

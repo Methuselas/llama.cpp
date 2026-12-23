@@ -2234,6 +2234,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.offload_kqv       = !params.no_kv_offload;
     cparams.kv_device_limit   = (size_t) params.kv_device_limit * 1024 * 1024;
     cparams.kv_mapped_limit   = (size_t) params.kv_mapped_limit * 1024 * 1024;
+    cparams.kv_staging_size   = (size_t) params.kv_staging      * 1024 * 1024;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;

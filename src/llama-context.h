@@ -332,6 +332,9 @@ private:
     // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
 
+    // allocate the buffers that attention copies mapped K/V into, once the K/V placement and flash attention are known
+    void kv_staging_reserve();
+
     // wait until the parent and the other children, which share the compute buffers, are done with them
     void sched_sync_family();
 
@@ -361,6 +364,7 @@ private:
 
     llama_cparams cparams;
     llama_kv_placement kv_placement;
+    bool kv_staging_ready = false;
     bool kv_rows_active = false;
 
     llama_adapter_cvec_ptr  cvec;
@@ -471,6 +475,10 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // device buffers for K/V of mapped host memory, see llama_context_params::kv_staging_size
+    std::vector<ggml_backend_buffer_ptr> kv_staging_bufs;
+    std::map<ggml_backend_buffer_type_t, size_t> kv_staging_sizes;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

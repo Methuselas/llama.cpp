@@ -13,13 +13,24 @@
 struct llama_kv_placement {
     size_t device_limit = 0; // per device, 0 = no limit
     size_t mapped_limit = 0; // 0 = no limit
+    size_t staging_size = 0; // per device, part of device_limit that is not available to K/V tensors
 
     std::map<ggml_backend_dev_t, size_t> device_used;
-    size_t mapped_used = 0;
+    std::map<ggml_backend_dev_t, size_t> mapped_used;
+    size_t mapped_layer_max = 0; // largest K + V of one layer in mapped memory
+
+    size_t mapped_total() const {
+        size_t total = 0;
+        for (const auto & [dev, used] : mapped_used) {
+            total += used;
+        }
+        return total;
+    }
 
     void reset() {
         device_used.clear();
-        mapped_used = 0;
+        mapped_used.clear();
+        mapped_layer_max = 0;
     }
 };
 

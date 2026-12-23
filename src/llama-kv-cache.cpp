@@ -72,7 +72,8 @@ static ggml_backend_buffer_type_t place_tensor(
         ggml_type type,
         int64_t ne0,
         int64_t ne1,
-        int64_t ne2) {
+        int64_t ne2,
+        size_t & mapped_layer) {
     ggml_init_params params = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
@@ -84,7 +85,7 @@ static ggml_backend_buffer_type_t place_tensor(
             ggml_backend_buft_get_alignment(buft));
 
     size_t & used = placement.device_used[dev];
-    if (used + size <= placement.device_limit) {
+    if (used + size + placement.staging_size <= placement.device_limit) {
         used += size;
         return buft;
     }
@@ -97,11 +98,12 @@ static ggml_backend_buffer_type_t place_tensor(
         throw std::runtime_error(std::string("kv_device_limit: ") + ggml_backend_dev_name(dev) + " has no device-mapped host memory");
     }
 
-    if (placement.mapped_limit > 0 && placement.mapped_used + size > placement.mapped_limit) {
+    if (placement.mapped_limit > 0 && placement.mapped_total() + size > placement.mapped_limit) {
         throw std::runtime_error("kv_mapped_limit: the KV cache needs more than " +
                 std::to_string(placement.mapped_limit / (1024*1024)) + " MiB of host memory");
     }
-    placement.mapped_used += size;
+    placement.mapped_used[dev] += size;
+    mapped_layer += size;
 
     return buft_mapped;
 }
@@ -311,8 +313,10 @@ llama_kv_cache::llama_kv_cache(
 
         if (limited) {
             auto * dev = model.dev_layer(il);
-            ctx_k = has_k ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_k, n_embd_k_gqa, kv_size, n_stream)) : nullptr;
-            ctx_v = has_v ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_v, n_embd_v_gqa, kv_size, n_stream)) : nullptr;
+            size_t mapped_layer = 0;
+            ctx_k = has_k ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_k, n_embd_k_gqa, kv_size, n_stream, mapped_layer)) : nullptr;
+            ctx_v = has_v ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_v, n_embd_v_gqa, kv_size, n_stream, mapped_layer)) : nullptr;
+            offload.placement->mapped_layer_max = std::max(offload.placement->mapped_layer_max, mapped_layer);
             if ((has_k && !ctx_k) || (has_v && !ctx_v)) {
                 throw std::runtime_error("failed to create ggml context for kv cache");
             }
@@ -437,8 +441,8 @@ llama_kv_cache::llama_kv_cache(
         for (const auto & [dev, used] : offload.placement->device_used) {
             device_used += used;
         }
-        LLAMA_LOG_INFO("%s: KV placement so far: device %.2f MiB (limit %.2f MiB per device), device-mapped host %.2f MiB (pinned)\n", __func__,
-                device_used/1024.0/1024.0, offload.placement->device_limit/1024.0/1024.0, offload.placement->mapped_used/1024.0/1024.0);
+        LLAMA_LOG_INFO("%s: KV placement so far: device %.2f MiB (limit %.2f MiB per device, %.2f MiB of it for staging), device-mapped host %.2f MiB (pinned)\n", __func__,
+                device_used/1024.0/1024.0, offload.placement->device_limit/1024.0/1024.0, offload.placement->staging_size/1024.0/1024.0, offload.placement->mapped_total()/1024.0/1024.0);
     }
 
     {

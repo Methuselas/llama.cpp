@@ -220,7 +220,16 @@ llama_context::llama_context(
     cparams.offload_kqv             = params.offload_kqv;
     kv_placement.device_limit       = params.kv_device_limit;
     kv_placement.mapped_limit       = params.kv_mapped_limit;
+    kv_placement.staging_size       = params.kv_staging_size;
     cparams.offload_kqv.placement   = &kv_placement;
+    if (params.kv_staging_size > 0) {
+        if (!params.offload_kqv || params.kv_device_limit == 0) {
+            throw std::runtime_error("kv_staging_size needs a KV cache offload with kv_device_limit");
+        }
+        if (params.kv_staging_size > params.kv_device_limit) {
+            throw std::runtime_error("kv_staging_size is part of kv_device_limit and must not exceed it");
+        }
+    }
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -1081,6 +1090,8 @@ void llama_context::sched_reserve() {
     // only the recreate above uses the memory parameters
     params_mem.mem_other = nullptr;
 
+    kv_staging_reserve();
+
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
     // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
@@ -1219,6 +1230,60 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+void llama_context::kv_staging_reserve() {
+    if (kv_staging_ready || !memory) {
+        return;
+    }
+    kv_staging_ready = true;
+
+    const size_t size = kv_placement.staging_size;
+    if (size == 0) {
+        return;
+    }
+    if (kv_placement.mapped_total() == 0) {
+        LLAMA_LOG_INFO("%s: all K/V are in device memory, no staging buffer needed\n", __func__);
+        return;
+    }
+    if (!cparams.flash_attn) {
+        LLAMA_LOG_WARN("%s: staging needs flash attention, the K/V in host memory are read directly (slow)\n", __func__);
+        return;
+    }
+
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        if (kv_placement.mapped_used.find(dev) == kv_placement.mapped_used.end()) {
+            continue;
+        }
+
+        auto * set_staging = (bool (*)(ggml_backend_t, ggml_backend_buffer_t))
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_set_mapped_staging");
+        if (!set_staging) {
+            throw std::runtime_error(std::string("kv_staging_size is not supported by ") + ggml_backend_dev_name(dev));
+        }
+
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend.get());
+        kv_staging_sizes[buft] += size;
+        if (model.no_alloc()) {
+            continue;
+        }
+
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, size));
+        if (!buf) {
+            throw std::runtime_error("failed to allocate the K/V staging buffer");
+        }
+        if (!set_staging(backend.get(), buf.get())) {
+            throw std::runtime_error(std::string("failed to enable K/V staging on ") + ggml_backend_dev_name(dev));
+        }
+        LLAMA_LOG_INFO("%s: %10s K/V staging buffer size = %8.2f MiB\n", __func__, ggml_backend_buft_name(buft), size/1024.0/1024.0);
+        kv_staging_bufs.push_back(std::move(buf));
+    }
+
+    if (kv_placement.mapped_layer_max > size) {
+        LLAMA_LOG_WARN("%s: a full KV cache needs a %.2f MiB staging buffer, attention that needs more than %.2f MiB reads host memory directly (slow)\n",
+                __func__, kv_placement.mapped_layer_max/1024.0/1024.0, size/1024.0/1024.0);
+    }
 }
 
 void llama_context::synchronize() {
@@ -4618,6 +4683,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    for (const auto & [buft, size] : kv_staging_sizes) {
+        ret[buft].context += size;
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -4928,6 +4996,7 @@ llama_context_params llama_context_default_params() {
         /*.ctx_other                   =*/ nullptr,
         /*.kv_device_limit             =*/ 0,
         /*.kv_mapped_limit             =*/ 0,
+        /*.kv_staging_size             =*/ 0,
     };
 
     return result;

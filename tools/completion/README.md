@@ -133,6 +133,7 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
 | `-kvo, --kv-offload, -nkvo, --no-kv-offload` | whether to enable KV cache offloading (default: enabled)<br/>(env: LLAMA_ARG_KV_OFFLOAD) |
 | `--kv-device-limit N` | keep at most N MiB of KV cache per device and put the other K/V tensors in pinned host memory that the GPU reads directly; exact but slower (CUDA, needs KV offload, 0 = no limit, default: 0)<br/>(env: LLAMA_ARG_KV_DEVICE_LIMIT) |
 | `--kv-mapped-limit N` | fail to load if --kv-device-limit would need more than N MiB of pinned host memory (0 = no limit, default: 0)<br/>(env: LLAMA_ARG_KV_MAPPED_LIMIT) |
+| `--kv-staging N` | use N MiB of --kv-device-limit as a buffer that flash attention copies the K/V of pinned host memory into, much faster than reading them directly (0 = read directly, default: 0)<br/>(env: LLAMA_ARG_KV_STAGING) |
 | `--repack, -nr, --no-repack` | whether to enable weight repacking (default: enabled)<br/>(env: LLAMA_ARG_REPACK) |
 | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
 | `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |

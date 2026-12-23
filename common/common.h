@@ -616,6 +616,7 @@ struct common_params {
     bool no_kv_offload     = false; // disable KV offloading
     int32_t kv_device_limit = 0;    // max MiB of KV cache per device, the rest in device-mapped host memory, 0 = no limit
     int32_t kv_mapped_limit = 0;    // max MiB of KV cache in device-mapped host memory, 0 = no limit
+    int32_t kv_staging      = 0;    // MiB of kv_device_limit used to copy K/V of host memory to the device, 0 = read them directly
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device

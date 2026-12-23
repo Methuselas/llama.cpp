@@ -446,6 +446,10 @@ extern "C" {
         // the others go to pinned host memory that the device kernels use directly (needs backend support)
         size_t kv_device_limit; // max bytes of KV cache per device, 0 = no limit
         size_t kv_mapped_limit; // max bytes of KV cache in device-mapped host memory, 0 = no limit
+
+        // part of kv_device_limit used as a buffer that flash attention copies the K/V of host memory into, per device
+        // faster than reading host memory from the kernels, 0 = read it directly
+        size_t kv_staging_size;
     };
 
     struct llama_model_tensor_override {
