@@ -86,6 +86,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <chrono>
 #include <mutex>
 #include <cstdarg>
 #include <cstdio>
@@ -2146,6 +2147,84 @@ static void ggml_cuda_staging_count(ggml_backend_cuda_context & ctx, const ggml_
     }
 }
 
+// experiment only: GGML_CUDA_MAPPED_TRACE=<file> appends one CSV line per launched graph with the bytes of mapped K/V that it uses
+//   staged: passed to cudaMemcpyAsync by ggml_cuda_flash_attn_ext_staged
+//   direct: extent of the K/V that attention kernels read in place; a kernel can read a byte more than once
+//   other:  extent of mapped tensors read by other ops
+//   write:  bytes written to mapped tensors
+static void ggml_cuda_mapped_trace(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    static const char * path = getenv("GGML_CUDA_MAPPED_TRACE");
+    if (path == nullptr) {
+        return;
+    }
+
+    int     n_attn = 0, n_staged = 0, n_direct = 0;
+    int64_t n_tokens = 0;
+    size_t  staged = 0, direct = 0, other = 0, write = 0;
+
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_is_empty(node) || node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+                node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            if (n_attn++ == 0) {
+                n_tokens = node->src[0]->ne[1];
+            }
+            const size_t pad = ggml_cuda_staging_size_kv(node); // padded, the staging decides with the same number
+            if (pad == 0) {
+                continue;
+            }
+            const ggml_tensor * k = node->src[1];
+            const ggml_tensor * v = node->src[2];
+            const size_t size = (ggml_cuda_tensor_is_mapped(k) ? ggml_nbytes(k) : 0) + (v != k && ggml_cuda_tensor_is_mapped(v) ? ggml_nbytes(v) : 0);
+            if (pad <= ctx.staging_size) {
+                staged += size;
+                n_staged++;
+            } else {
+                direct += size;
+                n_direct++;
+            }
+            continue;
+        }
+        const bool is_write = ggml_cuda_tensor_is_mapped(node);
+        if (is_write) {
+            write += node->op == GGML_OP_SET_ROWS ? ggml_row_size(node->type, node->ne[0]) * ggml_nelements(node->src[1]) : ggml_nbytes(node);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const ggml_tensor * src = node->src[j];
+            // CPY has its destination as a source, but does not read it
+            const bool is_dst = is_write && node->op == GGML_OP_CPY && j == 1;
+            if (src != nullptr && !is_dst && ggml_cuda_tensor_is_mapped(src)) {
+                other += ggml_nbytes(src);
+            }
+        }
+    }
+
+    static std::mutex mutex;
+    static FILE * file = nullptr;
+    static bool failed = false;
+
+    std::lock_guard<std::mutex> lock(mutex);
+    if (file == nullptr && !failed) {
+        file = fopen(path, "a");
+        if (file == nullptr) {
+            GGML_LOG_ERROR("%s: cannot open %s\n", __func__, path);
+            failed = true;
+        } else {
+            fprintf(file, "time_us,ctx,nodes,attn,tokens,staged_ops,direct_ops,staged,direct,other,write\n");
+        }
+    }
+    if (file == nullptr) {
+        return;
+    }
+    const long long now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    fprintf(file, "%lld,%p,%d,%d,%lld,%d,%d,%zu,%zu,%zu,%zu\n", now, (const void *) &ctx, cgraph->n_nodes, n_attn, (long long) n_tokens,
+            n_staged, n_direct, staged, direct, other, write);
+    fflush(file);
+}
+
 // attention with mapped K/V: copy them to the scratch on the same stream, then run the unchanged kernel on the copies
 static void ggml_cuda_flash_attn_ext_staged(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const size_t size = ggml_cuda_staging_size_kv(dst);
@@ -3178,6 +3257,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
 
     ggml_cuda_staging_count(*cuda_ctx, cgraph);
+    ggml_cuda_mapped_trace(*cuda_ctx, cgraph);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
