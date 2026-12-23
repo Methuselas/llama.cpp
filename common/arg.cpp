@@ -2470,6 +2470,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
     add_opt(common_arg(
+        {"--kv-device-limit"}, "N",
+        string_format("keep at most N MiB of KV cache per device and put the other K/V tensors in pinned host memory "
+            "that the GPU reads directly; exact but slower (CUDA, needs KV offload, 0 = no limit, default: %d)", params.kv_device_limit),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-device-limit must not be negative");
+            }
+            params.kv_device_limit = value;
+        }
+    ).set_env("LLAMA_ARG_KV_DEVICE_LIMIT"));
+    add_opt(common_arg(
+        {"--kv-mapped-limit"}, "N",
+        string_format("fail to load if --kv-device-limit would need more than N MiB of pinned host memory (0 = no limit, default: %d)", params.kv_mapped_limit),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-mapped-limit must not be negative");
+            }
+            params.kv_mapped_limit = value;
+        }
+    ).set_env("LLAMA_ARG_KV_MAPPED_LIMIT"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),

@@ -614,6 +614,8 @@ struct common_params {
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
+    int32_t kv_device_limit = 0;    // max MiB of KV cache per device, the rest in device-mapped host memory, 0 = no limit
+    int32_t kv_mapped_limit = 0;    // max MiB of KV cache in device-mapped host memory, 0 = no limit
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device

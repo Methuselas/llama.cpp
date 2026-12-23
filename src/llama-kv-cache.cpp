@@ -64,6 +64,48 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
     }
 }
 
+// choose device memory or device-mapped host memory for one whole K or V tensor
+static ggml_backend_buffer_type_t place_tensor(
+        llama_kv_placement & placement,
+        ggml_backend_dev_t dev,
+        ggml_backend_buffer_type_t buft,
+        ggml_type type,
+        int64_t ne0,
+        int64_t ne1,
+        int64_t ne2) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+
+    const size_t size = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, ggml_new_tensor_3d(ctx.get(), type, ne0, ne1, ne2)),
+            ggml_backend_buft_get_alignment(buft));
+
+    size_t & used = placement.device_used[dev];
+    if (used + size <= placement.device_limit) {
+        used += size;
+        return buft;
+    }
+
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    auto * get_mapped = (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_mapped_buffer_type");
+    ggml_backend_buffer_type_t buft_mapped = get_mapped ? get_mapped(dev) : nullptr;
+    if (!buft_mapped) {
+        throw std::runtime_error(std::string("kv_device_limit: ") + ggml_backend_dev_name(dev) + " has no device-mapped host memory");
+    }
+
+    if (placement.mapped_limit > 0 && placement.mapped_used + size > placement.mapped_limit) {
+        throw std::runtime_error("kv_mapped_limit: the KV cache needs more than " +
+                std::to_string(placement.mapped_limit / (1024*1024)) + " MiB of host memory");
+    }
+    placement.mapped_used += size;
+
+    return buft_mapped;
+}
+
 //
 // llama_kv_cache
 //
@@ -75,7 +117,7 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type   type_k,
                 ggml_type   type_v,
                      bool   v_trans,
-                     bool   offload,
+                     llama_kv_offload   offload,
                      bool   unified,
                  uint32_t   kv_size,
                  uint32_t   n_seq_max,
@@ -239,6 +281,7 @@ llama_kv_cache::llama_kv_cache(
                              (filter_mmap == nullptr || filter_mmap(il));
 
         ggml_context * ctx = nullptr;
+        bool limited = false;
         if (in_file) {
             if (!ctx_file) {
                 ggml_init_params params = {
@@ -252,6 +295,8 @@ llama_kv_cache::llama_kv_cache(
             kv_file_layers.insert(il);
         } else {
             ctx = ctx_for_buft(buft);
+            limited = offload && offload.placement != nullptr && offload.placement->device_limit > 0 &&
+                ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU;
         }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
@@ -260,8 +305,20 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_context * ctx_k = ctx;
+        ggml_context * ctx_v = ctx;
+
+        if (limited) {
+            auto * dev = model.dev_layer(il);
+            ctx_k = has_k ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_k, n_embd_k_gqa, kv_size, n_stream)) : ctx;
+            ctx_v = has_v ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_v, n_embd_v_gqa, kv_size, n_stream)) : ctx;
+            if (!ctx_k || !ctx_v) {
+                throw std::runtime_error("failed to create ggml context for kv cache");
+            }
+        }
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx_k, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx_v, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -270,8 +327,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx_k, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx_v, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -372,6 +429,15 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (offload && offload.placement != nullptr && offload.placement->device_limit > 0) {
+        size_t device_used = 0;
+        for (const auto & [dev, used] : offload.placement->device_used) {
+            device_used += used;
+        }
+        LLAMA_LOG_INFO("%s: KV placement so far: device %.2f MiB (limit %.2f MiB per device), device-mapped host %.2f MiB (pinned)\n", __func__,
+                device_used/1024.0/1024.0, offload.placement->device_limit/1024.0/1024.0, offload.placement->mapped_used/1024.0/1024.0);
     }
 
     {

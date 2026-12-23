@@ -916,7 +916,7 @@ static void dsv4_make_k_only(llama_hparams & hparams) {
 llama_dsv4_comp_state::llama_dsv4_comp_state(
         const llama_model & model,
                      bool   no_alloc,
-                     bool   offload,
+                     llama_kv_offload   offload,
                      bool   unified,
                  uint32_t   n_seq_max,
                  uint32_t   ratio,
@@ -1230,7 +1230,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
                 ggml_type   type_k,
                 ggml_type   type_v,
                      bool   v_trans,
-                     bool   offload,
+                     llama_kv_offload   offload,
                      bool   swa_full,
                      bool   unified,
                  uint32_t   kv_size,

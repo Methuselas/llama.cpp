@@ -218,6 +218,9 @@ llama_context::llama_context(
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
+    kv_placement.device_limit       = params.kv_device_limit;
+    kv_placement.mapped_limit       = params.kv_mapped_limit;
+    cparams.offload_kqv.placement   = &kv_placement;
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -586,6 +589,7 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        kv_placement.reset();
         memory.reset(model.create_memory(params_mem, cparams));
 
         // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
@@ -1066,6 +1070,7 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: flash attention disabled, recreating the memory with transposed V\n", __func__);
         mctx.reset();
         memory.reset();
+        kv_placement.reset();
         memory.reset(model.create_memory(params_mem, cparams));
         mctx = memory->init_full();
         if (!mctx) {
@@ -4921,6 +4926,8 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.kv_device_limit             =*/ 0,
+        /*.kv_mapped_limit             =*/ 0,
     };
 
     return result;
