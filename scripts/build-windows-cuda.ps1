@@ -2,13 +2,14 @@
 # Usage: scripts\build-windows-cuda.ps1 -BuildDir <dir> [-Source <dir>] [-CudaArch "75-real;89-real"]
 param(
     [Parameter(Mandatory = $true)][string]$BuildDir,
-    [string]$Source = (Split-Path -Parent $PSScriptRoot),
+    [string]$Source = "",
     [string]$CudaArch = "75-real;89-real",
     # extra header directory, e.g. for nvml.h when the toolkit was installed without the NVML headers
     [string]$ExtraInclude = "",
     [int]$Jobs = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
 )
 $ErrorActionPreference = "Stop"
+if (-not $Source) { $Source = Split-Path -Parent $PSScriptRoot }
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -version "[17.0,18.0)" -latest -products * -property installationPath
