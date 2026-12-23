@@ -2194,8 +2194,8 @@ static void ggml_cuda_mapped_trace(const ggml_backend_cuda_context & ctx, const 
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             const ggml_tensor * src = node->src[j];
-            // CPY has its destination as a source, but does not read it
-            const bool is_dst = is_write && node->op == GGML_OP_CPY && j == 1;
+            // CPY and SET_ROWS have their destination as a source, but do not read it
+            const bool is_dst = is_write && src != nullptr && src->data == node->data && (node->op == GGML_OP_CPY || node->op == GGML_OP_SET_ROWS);
             if (src != nullptr && !is_dst && ggml_cuda_tensor_is_mapped(src)) {
                 other += ggml_nbytes(src);
             }
