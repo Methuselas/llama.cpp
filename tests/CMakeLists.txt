@@ -358,6 +358,9 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-backend-mapped-buffer.cpp  LABEL behavior  LINK llama)
+# the same test with the CUDA staging buffer, and with one too small for the attention inputs
+llama_test(test-backend-mapped-buffer NAME test-backend-mapped-buffer-staged LABEL behavior)
+set_property(TEST test-backend-mapped-buffer-staged PROPERTY ENVIRONMENT "GGML_CUDA_MAPPED_STAGING_MIB=64")
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
