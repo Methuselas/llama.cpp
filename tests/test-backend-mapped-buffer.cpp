@@ -29,6 +29,13 @@ static void test_device(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft_
     CHECK(ggml_backend_supports_buft(backend, buft_mapped));
     CHECK(!ggml_backend_buft_is_host(buft_mapped));
 
+    // another device of the same backend must not accept the buffer
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); i++) {
+        ggml_backend_dev_t other = ggml_backend_reg_dev_get(reg, i);
+        CHECK(other == dev || !ggml_backend_dev_supports_buft(other, buft_mapped));
+    }
+
     ggml_init_params params = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
 
     ggml_context_ptr ctx_mapped(ggml_init(params));
@@ -72,6 +79,14 @@ static void test_device(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft_
     ggml_backend_tensor_copy(d, b);
     CHECK(get(b) == va);
 
+    // asynchronous copies on the backend stream
+    std::vector<float> vb(va.rbegin(), va.rend());
+    std::vector<float> read_back(va.size());
+    ggml_backend_tensor_set_async(backend, b, vb.data(), 0, ggml_nbytes(b));
+    ggml_backend_tensor_get_async(backend, b, read_back.data(), 0, ggml_nbytes(b));
+    ggml_backend_synchronize(backend);
+    CHECK(read_back == vb);
+
     // graph ops: copy, write rows into mapped memory, read rows from it
     ggml_context_ptr ctx_graph(ggml_init(params));
     ggml_cgraph * graph = ggml_new_graph(ctx_graph.get());
@@ -83,7 +98,9 @@ static void test_device(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft_
 
     ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     CHECK(ggml_gallocr_alloc_graph(galloc, graph));
-    CHECK(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    CHECK(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
+    // ordered after the graph without a synchronization in between
+    ggml_backend_tensor_get_async(backend, b, read_back.data(), 0, ggml_nbytes(b));
     ggml_backend_synchronize(backend);
 
     std::vector<float> expected = va;
@@ -92,6 +109,7 @@ static void test_device(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft_
             expected[vidxs[r] * NE0 + i] = vrows[r * NE0 + i];
         }
     }
+    CHECK(read_back == expected);
     CHECK(get(b) == expected);
     CHECK(get(out) == vrows);
 
