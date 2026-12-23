@@ -294,11 +294,12 @@ llama_kv_cache::llama_kv_cache(
             ctx = ctx_file.get();
             kv_file_layers.insert(il);
         } else {
-            ctx = ctx_for_buft(buft);
             limited = offload && offload.placement != nullptr && offload.placement->device_limit > 0 &&
                 ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+            // with a limit, create contexts only for the chosen buffer types: an empty context cannot be allocated
+            ctx = limited ? nullptr : ctx_for_buft(buft);
         }
-        if (!ctx) {
+        if (!ctx && !limited) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
 
@@ -310,9 +311,9 @@ llama_kv_cache::llama_kv_cache(
 
         if (limited) {
             auto * dev = model.dev_layer(il);
-            ctx_k = has_k ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_k, n_embd_k_gqa, kv_size, n_stream)) : ctx;
-            ctx_v = has_v ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_v, n_embd_v_gqa, kv_size, n_stream)) : ctx;
-            if (!ctx_k || !ctx_v) {
+            ctx_k = has_k ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_k, n_embd_k_gqa, kv_size, n_stream)) : nullptr;
+            ctx_v = has_v ? ctx_for_buft(place_tensor(*offload.placement, dev, buft, type_v, n_embd_v_gqa, kv_size, n_stream)) : nullptr;
+            if ((has_k && !ctx_k) || (has_v && !ctx_v)) {
                 throw std::runtime_error("failed to create ggml context for kv cache");
             }
         }
