@@ -1262,7 +1262,10 @@ void llama_context::kv_staging_reserve() {
     if (size == 0) {
         return;
     }
-    if (kv_placement.mapped_total() == 0) {
+    // experiment only: an MTP draft context that reads the K/V of the target owns none, so it finds nothing mapped and reads them directly
+    static const bool stage_shared = getenv("LLAMA_EXP_STAGE_SHARED_KV") != nullptr;
+    const bool force = stage_shared && kv_placement.mapped_total() == 0;
+    if (kv_placement.mapped_total() == 0 && !force) {
         LLAMA_LOG_INFO("%s: all K/V are in device memory, no staging buffer needed\n", __func__);
         return;
     }
@@ -1273,7 +1276,7 @@ void llama_context::kv_staging_reserve() {
 
     for (auto & backend : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
-        if (kv_placement.mapped_used.find(dev) == kv_placement.mapped_used.end()) {
+        if (force ? ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU : kv_placement.mapped_used.find(dev) == kv_placement.mapped_used.end()) {
             continue;
         }
 
