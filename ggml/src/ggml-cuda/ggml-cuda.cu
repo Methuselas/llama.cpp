@@ -1423,8 +1423,11 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
     return ctx->name.c_str();
 }
 
+static bool ggml_backend_buft_is_cuda_mapped(ggml_backend_buffer_type_t buft);
+
 static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
+    // mapped buffers use the same buffer context and are accepted wherever a CUDA buffer is
+    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name || ggml_backend_buft_is_cuda_mapped(buft);
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -1564,7 +1567,8 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_mapped_buffer_type_int
 
 static bool ggml_backend_buft_is_cuda_mapped(ggml_backend_buffer_type_t buft) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    return buft->iface.get_name == ggml_backend_cuda_mapped_buffer_type_get_name;
+    // not get_name: it has the same body as the device buffer type's, and a linker may fold the two into one address
+    return buft->iface.alloc_buffer == ggml_backend_cuda_mapped_buffer_type_alloc_buffer;
 #else
     GGML_UNUSED(buft);
     return false;
